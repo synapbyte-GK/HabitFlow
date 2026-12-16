@@ -12,6 +12,8 @@ const NAV = [
   { id: 'data', label: 'Data', icon: Database },
 ];
 
+const AUTH_REDIRECT_URL = import.meta.env.VITE_AUTH_REDIRECT_URL || 'https://habitflow-20261216.netlify.app';
+
 const Message = ({ title, text }) => (
   <div className="flex min-h-screen items-center justify-center p-6 text-center">
     <div>
@@ -30,56 +32,162 @@ const Banner = ({ tone, children, onClose }) => (
 
 export default function App() {
   const [session, setSession] = useState(null);
+  const [recoveringPassword, setRecoveringPassword] = useState(false);
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
     if (!supabase) return setReady(true);
     supabase.auth.getSession().then(({ data }) => { setSession(data.session); setReady(true); });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
+      setSession(s);
+      if (event === 'PASSWORD_RECOVERY') setRecoveringPassword(true);
+    });
     return () => sub.subscription.unsubscribe();
   }, []);
 
   if (!supabase) return <Message title="Configuration missing" text="Copy .env.example to .env, add your Supabase URL and anon key, then restart the dev server." />;
   if (!ready) return <Message title="Loading…" />;
-  if (!session) return <Auth />;
+  if (!session || recoveringPassword) {
+    return <Auth recoveringPassword={recoveringPassword} onPasswordUpdated={() => setRecoveringPassword(false)} />;
+  }
   return <Workspace user={session.user} />;
 }
 
-function Auth() {
+function Auth({ recoveringPassword = false, onPasswordUpdated }) {
   const [mode, setMode] = useState('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [info, setInfo] = useState('');
+  const [showResendConfirmation, setShowResendConfirmation] = useState(false);
+
+  async function resendConfirmation() {
+    setErr(''); setInfo('');
+    if (!email.includes('@')) return setErr('Enter your email address first.');
+    setBusy(true);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email,
+        options: { emailRedirectTo: AUTH_REDIRECT_URL },
+      });
+      if (error) throw error;
+      setInfo('Confirmation email requested. Check your inbox and spam folder; email delivery may be limited by the project settings.');
+    } catch (error) {
+      setErr(error.message || 'Unable to resend the confirmation email. Please try again later.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(e) {
     e.preventDefault();
     setErr(''); setInfo('');
-    if (!email.includes('@')) return setErr('Enter a valid email.');
-    if (password.length < 6) return setErr('Password must be at least 6 characters.');
+    if (!recoveringPassword && !email.includes('@')) return setErr('Enter a valid email.');
+    if (mode !== 'reset' && password.length < 6) return setErr('Password must be at least 6 characters.');
     setBusy(true);
-    const { data, error } = mode === 'signin'
-      ? await supabase.auth.signInWithPassword({ email, password })
-      : await supabase.auth.signUp({ email, password });
-    setBusy(false);
-    if (error) setErr(error.message);
-    else if (mode === 'signup' && !data.session) setInfo('Check your email to confirm your account.');
+    try {
+      if (recoveringPassword) {
+        const { error } = await supabase.auth.updateUser({ password });
+        if (error) throw error;
+        onPasswordUpdated();
+        return;
+      }
+
+      if (mode === 'reset') {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: AUTH_REDIRECT_URL });
+        if (error) throw error;
+        setInfo('Password reset link sent. Check your email.');
+        return;
+      }
+
+      const { data, error } = mode === 'signin'
+        ? await supabase.auth.signInWithPassword({ email, password })
+        : await supabase.auth.signUp({
+          email,
+          password,
+          options: { emailRedirectTo: AUTH_REDIRECT_URL },
+        });
+      if (error) {
+        const message = error.message.toLowerCase();
+        if (mode === 'signin' && message.includes('email not confirmed')) {
+          setErr('Confirm your email before signing in. If the email did not arrive, request another below.');
+          setShowResendConfirmation(true);
+        } else if (mode === 'signin' && message === 'invalid login credentials') {
+          setErr('Email or password is incorrect. If you just signed up, confirm your email or request another confirmation below. Otherwise, reset your password.');
+          setShowResendConfirmation(true);
+        } else {
+          setErr(error.message);
+        }
+      } else if (mode === 'signup' && !data.session) {
+        setShowResendConfirmation(true);
+        setInfo(data.user?.identities?.length === 0
+          ? 'An account may already exist for this email. Try signing in, resetting your password, or requesting a confirmation email below.'
+          : 'This Supabase project still requires email confirmation. To sign in immediately after signup, turn off Confirm email in Supabase Auth settings.');
+      }
+    } catch (error) {
+      setErr(error.message || 'Unable to complete the request. Please try again.');
+    } finally {
+      setBusy(false);
+    }
   }
+
+  const title = recoveringPassword
+    ? 'Choose a new password'
+    : mode === 'reset'
+      ? 'Reset your password'
+      : mode === 'signin'
+        ? 'Sign in to your account'
+        : 'Create your account';
 
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <form onSubmit={submit} className={`${card} w-full max-w-sm space-y-4`}>
         <h1 className="text-2xl font-bold">HabitFlow</h1>
-        <p className="text-sm text-slate-500">{mode === 'signin' ? 'Sign in to your account' : 'Create your account'}</p>
-        <input className={field} type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} required />
-        <input className={field} type="password" placeholder="Password (min 6 characters)" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        <p className="text-sm text-slate-500">{title}</p>
+        {!recoveringPassword && (
+          <input className={field} type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        )}
+        {mode !== 'reset' && (
+          <input
+            className={field}
+            type="password"
+            placeholder={recoveringPassword ? 'New password (min 6 characters)' : 'Password (min 6 characters)'}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
+        )}
         {err && <p className="text-sm text-rose-500">{err}</p>}
         {info && <p className="text-sm text-emerald-600">{info}</p>}
-        <button className={`${primary} w-full`} disabled={busy}>{busy ? 'Please wait…' : mode === 'signin' ? 'Sign in' : 'Sign up'}</button>
-        <button type="button" className="w-full text-sm text-indigo-600" onClick={() => setMode(mode === 'signin' ? 'signup' : 'signin')}>
-          {mode === 'signin' ? 'No account? Sign up' : 'Have an account? Sign in'}
+        <button className={`${primary} w-full`} disabled={busy}>
+          {busy ? 'Please wait…' : recoveringPassword ? 'Update password' : mode === 'reset' ? 'Send reset link' : mode === 'signin' ? 'Sign in' : 'Sign up'}
         </button>
+        {!recoveringPassword && (
+          <>
+            {mode === 'signin' && (
+              <button type="button" className="w-full text-sm text-indigo-600" onClick={() => { setMode('reset'); setErr(''); setInfo(''); }}>
+                Forgot password?
+              </button>
+            )}
+            {(mode === 'signin' || mode === 'signup') && showResendConfirmation && (
+              <button type="button" className="w-full text-sm text-indigo-600" onClick={resendConfirmation} disabled={busy}>
+                Resend confirmation email
+              </button>
+            )}
+            {mode !== 'reset' && (
+              <button type="button" className="w-full text-sm text-indigo-600" onClick={() => { setMode(mode === 'signin' ? 'signup' : 'signin'); setErr(''); setInfo(''); }}>
+                {mode === 'signin' ? 'No account? Sign up' : 'Have an account? Sign in'}
+              </button>
+            )}
+            {mode === 'reset' && (
+              <button type="button" className="w-full text-sm text-indigo-600" onClick={() => { setMode('signin'); setErr(''); setInfo(''); }}>
+                Back to sign in
+              </button>
+            )}
+          </>
+        )}
       </form>
     </div>
   );
